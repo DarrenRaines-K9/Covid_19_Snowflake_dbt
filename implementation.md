@@ -30,18 +30,18 @@ covid-pipeline/
 │       └── retry.py               # Exponential backoff decorator
 ├── dbt/
 │   ├── models/
-│   │   ├── staging/
-│   │   │   ├── stg_cdc_cases.sql
-│   │   │   ├── stg_cdc_vaccinations.sql
-│   │   │   └── stg_who_global.sql
-│   │   ├── intermediate/
-│   │   │   ├── int_cases_unified.sql     # Cross-source join / harmonization
-│   │   │   ├── int_regional_rollups.sql
-│   │   │   └── int_vaccination_coverage.sql
-│   │   └── marts/
-│   │       ├── mart_public_health_kpis.sql
-│   │       ├── mart_geographic_comparison.sql
-│   │       └── mart_data_quality.sql
+│   │   ├── bronze/
+│   │   │   ├── cdc_cases.sql
+│   │   │   ├── cdc_vaccinations.sql
+│   │   │   └── who_global.sql
+│   │   ├── silver/
+│   │   │   ├── cases_unified.sql     # Cross-source join / harmonization
+│   │   │   ├── regional_rollups.sql
+│   │   │   └── vaccination_coverage.sql
+│   │   └── gold/
+│   │       ├── public_health_kpis.sql
+│   │       ├── geographic_comparison.sql
+│   │       └── data_quality.sql
 │   ├── tests/
 │   │   ├── generic/               # Reusable custom schema tests
 │   │   └── singular/              # One-off data assertions
@@ -58,7 +58,7 @@ covid-pipeline/
 │   ├── data_contracts.md
 │   └── runbook.md
 ├── .env.example
-└── docker-compose.yml             # Local Airflow environment
+└── pyproject.toml                 # uv project config — Airflow + all dependencies
 ```
 
 ---
@@ -72,25 +72,25 @@ DATABASE: COVID_ANALYTICS
 │   ├── CDC_CASES_RAW
 │   ├── CDC_VACCINATIONS_RAW
 │   └── WHO_GLOBAL_RAW
-├── STAGING         # dbt: 1:1 with raw sources, light cleaning + casting
-│   ├── STG_CDC_CASES
-│   ├── STG_CDC_VACCINATIONS
-│   └── STG_WHO_GLOBAL
-├── INTERMEDIATE    # dbt: joins, business logic, cross-source harmonization
-│   ├── INT_CASES_UNIFIED
-│   ├── INT_REGIONAL_ROLLUPS
-│   └── INT_VACCINATION_COVERAGE
-└── MARTS           # dbt: analytics-ready, dashboard-facing
-    ├── MART_PUBLIC_HEALTH_KPIS
-    ├── MART_GEOGRAPHIC_COMPARISON
-    └── MART_DATA_QUALITY
+├── BRONZE          # dbt: 1:1 with raw sources, light cleaning + casting
+│   ├── CDC_CASES
+│   ├── CDC_VACCINATIONS
+│   └── WHO_GLOBAL
+├── SILVER          # dbt: joins, business logic, cross-source harmonization
+│   ├── CASES_UNIFIED
+│   ├── REGIONAL_ROLLUPS
+│   └── VACCINATION_COVERAGE
+└── GOLD            # dbt: analytics-ready, dashboard-facing
+    ├── PUBLIC_HEALTH_KPIS
+    ├── GEOGRAPHIC_COMPARISON
+    └── DATA_QUALITY
 ```
 
 ### Key Design Decisions
 - **RAW schema is append-only.** Python ingestion always inserts; never updates or deletes. Include `ingested_at` timestamp on every raw table.
-- **Staging is stateless.** Each dbt run fully refreshes staging from raw. No incremental logic until you have a reason to optimize.
-- **Intermediate handles the hard join.** CDC is US-centric (state/county FIPS codes). WHO is country-level. The `int_cases_unified` model is where you reconcile geography — map US state totals to the WHO "United States" record for comparisons.
-- **Marts are the contract with the dashboard.** Column names in marts should not change without a dashboard update.
+- **Bronze is stateless.** Each dbt run fully refreshes bronze from raw. No incremental logic until you have a reason to optimize.
+- **Silver handles the hard join.** CDC is US-centric (state/county FIPS codes). WHO is country-level. The `cases_unified` model is where you reconcile geography — map US state totals to the WHO "United States" record for comparisons.
+- **Gold is the contract with the dashboard.** Column names in gold should not change without a dashboard update.
 
 ---
 
@@ -126,22 +126,22 @@ DATABASE: COVID_ANALYTICS
 
 ## 4. Medallion Layer Specifications
 
-### Staging Layer Rules (what dbt staging must do)
+### Bronze Layer Rules (what dbt bronze must do)
 - Cast all columns to correct types (dates as DATE, numerics as INTEGER/FLOAT — never VARCHAR)
 - Rename columns to snake_case consistent naming convention
 - Null-coalesce known nullable fields (e.g., `COALESCE(new_cases, 0)`)
-- Add `_source` column (`'cdc'` or `'who'`) on every staging model for lineage
+- Add `_source` column (`'cdc'` or `'who'`) on every bronze model for lineage
 - No joins, no aggregations — pure column-level transformations only
 
-### Intermediate Layer Rules
-- `int_cases_unified`: Normalize CDC state-level totals to match WHO country-level US records. Include both granularities with a `geographic_level` column (`'state'`, `'country'`).
-- `int_regional_rollups`: Aggregate CDC county data to state, state to national. Use window functions for 7-day rolling averages here.
-- `int_vaccination_coverage`: Join CDC vaccination data to case data by state + date. Calculate vaccination rate as `doses_administered / population * 100`.
+### Silver Layer Rules
+- `cases_unified`: Normalize CDC state-level totals to match WHO country-level US records. Include both granularities with a `geographic_level` column (`'state'`, `'country'`).
+- `regional_rollups`: Aggregate CDC county data to state, state to national. Use window functions for 7-day rolling averages here.
+- `vaccination_coverage`: Join CDC vaccination data to case data by state + date. Calculate vaccination rate as `doses_administered / population * 100`.
 
-### Marts Layer Rules
-- All marts must be queryable without joins — denormalized for dashboard performance
+### Gold Layer Rules
+- All gold models must be queryable without joins — denormalized for dashboard performance
 - Include human-readable labels alongside codes (e.g., `state_name` alongside `state_fips`)
-- `mart_data_quality`: Expose pipeline health metrics — row counts per source per date, null rates on key fields, latest `ingested_at` per source
+- `data_quality`: Expose pipeline health metrics — row counts per source per date, null rates on key fields, latest `ingested_at` per source
 
 ---
 
@@ -151,11 +151,11 @@ DATABASE: COVID_ANALYTICS
 
 | Metric | Implemented In | Logic Notes |
 |---|---|---|
-| 7-day rolling average of new cases | `int_regional_rollups` | `AVG(new_cases) OVER (PARTITION BY state ORDER BY report_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)` |
-| Case fatality rate by region | `mart_public_health_kpis` | `total_deaths / NULLIF(total_cases, 0)` — use NULLIF to prevent div/zero |
-| Cases per 100k population | `mart_geographic_comparison` | `(new_cases / population) * 100000` — requires population join |
-| Data freshness by source | `mart_data_quality` | `DATEDIFF('day', MAX(report_date), CURRENT_DATE)` per source |
-| Vaccination coverage vs case rate | `mart_public_health_kpis` | Correlation by state — scatter plot data in mart, correlation computed in Streamlit |
+| 7-day rolling average of new cases | `regional_rollups` | `AVG(new_cases) OVER (PARTITION BY state ORDER BY report_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)` |
+| Case fatality rate by region | `public_health_kpis` | `total_deaths / NULLIF(total_cases, 0)` — use NULLIF to prevent div/zero |
+| Cases per 100k population | `geographic_comparison` | `(new_cases / population) * 100000` — requires population join |
+| Data freshness by source | `data_quality` | `DATEDIFF('day', MAX(report_date), CURRENT_DATE)` per source |
+| Vaccination coverage vs case rate | `public_health_kpis` | Correlation by state — scatter plot data in gold, correlation computed in Streamlit |
 
 ### Custom Metrics (your 2 additions — defend these at presentation)
 
@@ -183,7 +183,7 @@ Every model gets these at minimum:
 - `test_7day_avg_not_null_after_day7.sql` — rolling avg should only be null in first 6 rows of a series
 
 ### Custom Generic Tests (tests/generic/)
-- `test_freshness_within_days.sql` — parameterized test: assert max `report_date` is within N days of current date. Apply to all staging models.
+- `test_freshness_within_days.sql` — parameterized test: assert max `report_date` is within N days of current date. Apply to all bronze models.
 - `test_no_future_dates.sql` — assert `report_date <= CURRENT_DATE` on all models
 
 ---
@@ -193,7 +193,7 @@ Every model gets these at minimum:
 ### DAG Structure
 ```
 [ingest_cdc_cases] ──┐
-                      ├──> [dbt_run_staging] ──> [dbt_run_intermediate] ──> [dbt_run_marts] ──> [dbt_test] ──> [quality_report_task]
+                      ├──> [dbt_run_bronze] ──> [dbt_run_silver] ──> [dbt_run_gold] ──> [dbt_test] ──> [quality_report_task]
 [ingest_who_global] ─┘
 ```
 
@@ -203,11 +203,11 @@ Every model gets these at minimum:
 |---|---|---|
 | `ingest_cdc_cases` | PythonOperator | Run CDC ingestion script, load to RAW |
 | `ingest_who_global` | PythonOperator | Download ECDC CSV, load to RAW |
-| `dbt_run_staging` | BashOperator | `dbt run --select staging` |
-| `dbt_run_intermediate` | BashOperator | `dbt run --select intermediate` |
-| `dbt_run_marts` | BashOperator | `dbt run --select marts` |
+| `dbt_run_bronze` | BashOperator | `dbt run --select bronze` |
+| `dbt_run_silver` | BashOperator | `dbt run --select silver` |
+| `dbt_run_gold` | BashOperator | `dbt run --select gold` |
 | `dbt_test` | BashOperator | `dbt test` — fails task if tests fail |
-| `quality_report_task` | PythonOperator | Query `mart_data_quality`, log summary to Airflow logs |
+| `quality_report_task` | PythonOperator | Query `data_quality`, log summary to Airflow logs |
 
 ### DAG Config
 - Schedule: `@daily` — government data typically updates once per day
@@ -235,17 +235,17 @@ app.py
 - Parameterize all queries by date range and geography using Streamlit sidebar widgets
 - For geographic viz: `st.map` for basic lat/lon or `plotly.express.choropleth` for choropleth maps (better for state-level)
 - Store Snowflake credentials in `st.secrets` — never hardcode
-- Keep the dashboard read-only — Streamlit should only SELECT from marts
+- Keep the dashboard read-only — Streamlit should only SELECT from gold
 
 ---
 
 ## 9. Day-by-Day Execution Plan
 
 ### Day 1 — Architecture & Foundation
-- [ ] Set up Snowflake warehouse, create all four schemas (`RAW`, `STAGING`, `INTERMEDIATE`, `MARTS`)
-- [ ] Create Snowflake service account with least-privilege roles: read/write on RAW for ingestion, read-only on RAW + full access to STAGING/INTERMEDIATE/MARTS for dbt
+- [ ] Set up Snowflake warehouse, create all four schemas (`RAW`, `BRONZE`, `SILVER`, `GOLD`)
+- [ ] Create Snowflake service account with least-privilege roles: read/write on RAW for ingestion, read-only on RAW + full access to BRONZE/SILVER/GOLD for dbt
 - [ ] Initialize repo with directory structure above, commit `.env.example`, set up `.gitignore` for credentials
-- [ ] Stand up local Airflow with docker-compose (use official Airflow image)
+- [ ] Stand up local Airflow via uv — add `apache-airflow` to `pyproject.toml` and run `uv run airflow standalone`
 - [ ] Initialize dbt project (`dbt init`), configure `profiles.yml` for Snowflake
 - [ ] Make first successful API call to CDC endpoint — understand pagination, inspect raw schema
 - [ ] Download one ECDC CSV — inspect columns, identify country code field, check population column
@@ -259,13 +259,13 @@ app.py
 - [ ] Build both loaders — write to raw with `ingested_at`, `batch_id`, `source_url` metadata columns
 - [ ] Run ingestion end-to-end: data should be queryable in Snowflake raw layer
 - [ ] Write `sources.yml` in dbt pointing at raw tables
-- [ ] Build all three staging models — focus on correct types, naming convention, nulls
-- [ ] Run `dbt run --select staging` successfully
-- [ ] **Day 2 exit criteria:** Raw tables populated, staging models run clean with no errors
+- [ ] Build all three bronze models — focus on correct types, naming convention, nulls
+- [ ] Run `dbt run --select bronze` successfully
+- [ ] **Day 2 exit criteria:** Raw tables populated, bronze models run clean with no errors
 
 ### Day 3 — Modeling, Testing, Orchestration
-- [ ] Build all intermediate models — tackle `int_cases_unified` first (hardest join)
-- [ ] Build all marts models
+- [ ] Build all silver models — tackle `cases_unified` first (hardest join)
+- [ ] Build all gold models
 - [ ] Run `dbt run` full — all layers green
 - [ ] Write all schema tests (not_null, unique, accepted_values)
 - [ ] Write all singular and generic custom tests
@@ -286,7 +286,7 @@ app.py
 ### Day 5 — Presentation & Stretch Goal
 - [ ] Dry run full live demo: Airflow trigger → dbt run → dashboard refresh
 - [ ] Prepare answers for likely Q&A topics (see Section 11)
-- [ ] **Stretch:** FastAPI app with `/api/v1/summary`, `/api/v1/trends`, `/api/v1/quality/status` endpoints pulling from marts
+- [ ] **Stretch:** FastAPI app with `/api/v1/summary`, `/api/v1/trends`, `/api/v1/quality/status` endpoints pulling from gold
 
 ---
 
@@ -308,10 +308,10 @@ app.py
 ## 11. Likely Q&A Topics — Prepare Answers
 
 - **"Why Snowflake over DuckDB or Postgres for this?"** — Scalability, native Airflow + dbt integrations, columnar storage for analytical queries, separation of compute and storage
-- **"How would you handle CDC schema changes in production?"** — Schema-on-read in raw, staging models as the schema adapter layer, dbt tests catch breakage immediately
+- **"How would you handle CDC schema changes in production?"** — Schema-on-read in raw, bronze models as the schema adapter layer, dbt tests catch breakage immediately
 - **"What happens if the WHO endpoint is down?"** — Retry logic in ingestion, Airflow retry config, partial pipeline success (CDC can run even if WHO fails with correct DAG design using separate task paths)
 - **"How would you scale this to 50 states' individual portals?"** — Parameterized ingestion scripts, one DAG per source group, Snowflake dynamic tables or incremental dbt models for volume
-- **"What's your data lineage story?"** — `_source` column on every model, `ingested_at` on all raw tables, dbt's built-in lineage graph, `mart_data_quality` freshness tracking
+- **"What's your data lineage story?"** — `_source` column on every model, `ingested_at` on all raw tables, dbt's built-in lineage graph, `data_quality` freshness tracking
 
 ---
 
@@ -333,7 +333,7 @@ The pipeline is complete when all of the following are true:
 
 - [ ] Airflow DAG runs end-to-end without manual intervention
 - [ ] `dbt test` reports 0 failures
-- [ ] `mart_data_quality` shows data freshness within 24 hours for both sources
+- [ ] `data_quality` shows data freshness within 24 hours for both sources
 - [ ] Streamlit dashboard loads all pages without errors
 - [ ] All 5 required metrics plus 2 custom metrics are visible in the dashboard
 - [ ] `docs/runbook.md` is complete enough that someone else could operate the pipeline
